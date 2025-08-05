@@ -10,6 +10,7 @@ import "../interfaces/IDebtToken.sol";
 import "../interfaces/ISortedTroves.sol";
 import "../interfaces/IVault.sol";
 import "../interfaces/IPriceFeed.sol";
+import "../interfaces/IERC4626.sol";
 import "../dependencies/SystemStart.sol";
 import "../dependencies/PrismaBase.sol";
 import "../dependencies/PrismaMath.sol";
@@ -144,6 +145,9 @@ contract TroveManager is PrismaBase, PrismaOwnable, SystemStart {
     // Map addresses with active troves to their RewardSnapshot
     mapping(address => RewardSnapshot) public rewardSnapshots;
 
+    // Add this mapping to store the Beefy vault for each collateral type
+    mapping(address => address) public collateralToBeefyVault;
+
     // Array of all active trove addresses - used to to compute an approximate hint off-chain, for the sorted list insertion
     address[] TroveOwners;
 
@@ -262,6 +266,11 @@ contract TroveManager is PrismaBase, PrismaOwnable, SystemStart {
         sunsetting = false;
         activeInterestIndex = INTEREST_PRECISION;
         lastActiveIndexUpdate = block.timestamp;
+    }
+
+    // Add an admin function to set these addresses
+    function setBeefyVault(address _collateral, address _beefyVault) external onlyOwner {
+        collateralToBeefyVault[_collateral] = _beefyVault;
     }
 
     function notifyRegisteredId(uint256[] calldata _assignedIds) external returns (bool) {
@@ -993,6 +1002,13 @@ contract TroveManager is PrismaBase, PrismaOwnable, SystemStart {
 
         Trove storage t = Troves[_borrower];
         require(t.status != Status.active, "BorrowerOps: Trove is active");
+
+        address beefyVault = collateralToBeefyVault[address(collateralToken)];
+        if (beefyVault != address(0)) {
+            collateralToken.approve(beefyVault, _collateralAmount);
+            IERC4626(beefyVault).deposit(_collateralAmount, address(this));
+        }
+
         t.status = Status.active;
         t.coll = _collateralAmount;
         t.debt = _compositeDebt;
@@ -1052,13 +1068,24 @@ contract TroveManager is PrismaBase, PrismaOwnable, SystemStart {
 
         uint256 newColl = t.coll;
         if (_collChange > 0) {
+            address beefyVault = collateralToBeefyVault[address(collateralToken)];
             if (_isCollIncrease) {
                 newColl = newColl + _collChange;
                 totalActiveCollateral = totalActiveCollateral + _collChange;
+                if (beefyVault != address(0)) {
+                    collateralToken.approve(beefyVault, _collChange);
+                    IERC4626(beefyVault).deposit(_collChange, address(this));
+                }
                 // trust that BorrowerOperations sent the collateral
             } else {
                 newColl = newColl - _collChange;
-                _sendCollateral(_receiver, _collChange);
+                if (beefyVault != address(0)) {
+                    uint assetsReceived = IERC4626(beefyVault).redeem(_collChange, address(this), address(this));
+                    require(assetsReceived <= _collChange, "Redemption error");
+                    _sendCollateral(_receiver, assetsReceived);
+                } else {
+                    _sendCollateral(_receiver, _collChange);
+                }
             }
             t.coll = newColl;
         }
